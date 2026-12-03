@@ -82,12 +82,19 @@ class ConfigurationWidget(QtWidgets.QWidget):
         self.auto_switch_note_lbl.setVisible(bool(text))
 
     def create_layout(self):
+        # Label and the add/remove pair on one line, the numbered
+        # configuration buttons on the next. On a single line the row grew by
+        # 28 px per configuration and pushed the sidebar wider every time the
+        # user added one.
         self.main_layout = QtWidgets.QHBoxLayout()
         self.main_layout.addWidget(self.configuration_lbl)
+        self.main_layout.addSpacerItem(HorizontalSpacerItem())
         self.main_layout.addWidget(self.add_configuration_btn)
         self.main_layout.addWidget(self.remove_configuration_btn)
-        self.main_layout.addWidget(self.configurations_btn_widget)
-        self.main_layout.addSpacerItem(HorizontalSpacerItem())
+
+        self._config_btns_row = QtWidgets.QHBoxLayout()
+        self._config_btns_row.addWidget(self.configurations_btn_widget)
+        self._config_btns_row.addSpacerItem(HorizontalSpacerItem())
 
         # Second line under the config buttons: auto-switch toggle + note.
         self._auto_switch_layout = QtWidgets.QVBoxLayout()
@@ -96,6 +103,7 @@ class ConfigurationWidget(QtWidgets.QWidget):
 
         self._outer_layout = QtWidgets.QVBoxLayout()
         self._outer_layout.addLayout(self.main_layout)
+        self._outer_layout.addLayout(self._config_btns_row)
         self._outer_layout.addLayout(self._auto_switch_layout)
         self.setLayout(self._outer_layout)
 

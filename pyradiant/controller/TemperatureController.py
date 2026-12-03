@@ -2069,6 +2069,87 @@ class TemperatureController(QtCore.QObject):
             return '(full-chip, auto-adapted)'
         return '(full-chip)'
 
+    @staticmethod
+    def _format_cal_timestamp(info):
+        """'2025-09-15 13:42' from the stored ISO string, or '' if unknown."""
+        raw = (info or {}).get('collected')
+        if not raw:
+            return ''
+        try:
+            return datetime.fromisoformat(str(raw)).strftime('%Y-%m-%d %H:%M')
+        except ValueError:
+            return str(raw)
+
+    def _sync_cal_file_info(self, side):
+        """Show when this side's intensity calibration was collected and with
+        what settings, under the filename in the calibration panel.
+
+        The point is identification: auto-saved configs pile up in
+        config_backup/ and a bare basename does not say which calibration a
+        given .trs carries or when it was taken. Everything here comes from
+        cfg.<side>_calibration_info, captured at cal-load time and persisted
+        in the .trs, so a restored config describes itself as well as a
+        freshly-loaded one. Blank for a cal with no recorded provenance
+        (every .trs written before this existed)."""
+        cfg = self.model.current_configuration
+        info = getattr(cfg, f'{side}_calibration_info', None)
+        path = getattr(cfg, f'{side}_calibration_filename', None)
+        lbl = getattr(self.widget, f'{side}_calibration_fileinfo_lbl')
+
+        if path is None:
+            lbl.setText('')
+            lbl.setToolTip('')
+            # Hand the filename label back to its own full-text tooltip,
+            # otherwise it keeps describing the cal that was just cleared.
+            getattr(self.widget, f'{side}_calibration_filename_lbl').setToolTip('')
+            return
+
+        info = info or {}
+        stamp = self._format_cal_timestamp(info)
+        # Say where the timestamp came from: an SPE header records the actual
+        # acquisition time, everything else only has the file's mtime.
+        if stamp:
+            prefix = ('collected' if info.get('collected_source') == 'file'
+                      else 'file dated')
+            parts = [f'{prefix} {stamp}']
+        else:
+            parts = []
+        if info.get('detector'):
+            parts.append(str(info['detector']))
+        if info.get('exposure_time'):
+            parts.append(f"{float(info['exposure_time']):g} s")
+        if info.get('gain') is not None:
+            parts.append(f"gain {float(info['gain']):g}")
+        n = info.get('num_frames')
+        if n:
+            parts.append(f"{int(n)} frame" + ('s' if int(n) != 1 else ''))
+        lbl.setText(' · '.join(parts))
+
+        # Tooltip carries the full path plus the fields too long for the line.
+        tip = [str(path)]
+        if stamp:
+            source = ('acquisition time from file header'
+                      if info.get('collected_source') == 'file'
+                      else 'file modification time (no acquisition time in this format)')
+            tip.append(f'Collected: {stamp}  ({source})')
+        else:
+            tip.append('Collected: unknown')
+        for label, key in (('Detector', 'detector'), ('Grating', 'grating'),
+                           ('Readout', 'readout_mode')):
+            if info.get(key):
+                tip.append(f'{label}: {info[key]}')
+        if info.get('exposure_time'):
+            tip.append(f"Exposure: {float(info['exposure_time']):g} s")
+        if info.get('gain') is not None:
+            tip.append(f"Gain: {float(info['gain']):g}")
+        if n:
+            tip.append(f'Frames in file: {int(n)}')
+        applied = getattr(cfg, f'{side}_temperature_model').calibration_frames_applied
+        tip.append('Frames averaged: '
+                   + ('all' if applied is None else f'{applied[0]}-{applied[1]}'))
+        lbl.setToolTip('\n'.join(tip))
+        getattr(self.widget, f'{side}_calibration_filename_lbl').setToolTip('\n'.join(tip))
+
     def ds_calculations_changed(self):
         self._refresh_configuration_buttons()
         self._push_ds_calibration_view()
@@ -2081,18 +2162,24 @@ class TemperatureController(QtCore.QObject):
         ds_fit_ok = f_ds is not None and cfg.frame_is_displayable('ds', f_ds)
       
 
+        # Filename and readout-mode badge live in separate labels now, so a
+        # long calibration name gets the panel's full width to itself.
         if self.model.current_configuration.ds_calibration_filename is not None:
-            label = str(os.path.basename(self.model.current_configuration.ds_calibration_filename))
-            tag = self._cal_mode_tag(self.model.current_configuration, 'ds')
-            if tag:
-                label = f"{label} {tag}"
-            self.widget.ds_calibration_filename_lbl.setText(label)
+            self.widget.ds_calibration_filename_lbl.setText(
+                str(os.path.basename(self.model.current_configuration.ds_calibration_filename)))
+            self.widget.ds_calibration_mode_lbl.setText(
+                self._cal_mode_tag(self.model.current_configuration, 'ds'))
         else:
             self.widget.ds_calibration_filename_lbl.setText('Select File...')
+            self.widget.ds_calibration_mode_lbl.setText('')
 
+        self._sync_cal_file_info('ds')
         self._sync_cal_frame_fields('ds')
 
-        self.widget.ds_standard_filename_lbl.setText(str(os.path.basename(self.model.current_configuration.ds_standard_filename)))
+        _std = str(self.model.current_configuration.ds_standard_filename)
+        self.widget.ds_standard_filename_lbl.setText(os.path.basename(_std))
+        # Label shows the basename; the tooltip carries the full path.
+        self.widget.ds_standard_filename_lbl.setToolTip(_std)
         # Programmatic sync: block signals so the toggled→set_ds_calibration_modus
         # side-effect doesn't mark the config dirty just from refreshing the UI.
         self.widget.ds_standard_rb.blockSignals(True)
@@ -2171,17 +2258,21 @@ class TemperatureController(QtCore.QObject):
         us_fit_ok = f_us is not None and cfg.frame_is_displayable('us', f_us)
  
         if self.model.current_configuration.us_calibration_filename is not None:
-            label = str(os.path.basename(self.model.current_configuration.us_calibration_filename))
-            tag = self._cal_mode_tag(self.model.current_configuration, 'us')
-            if tag:
-                label = f"{label} {tag}"
-            self.widget.us_calibration_filename_lbl.setText(label)
+            self.widget.us_calibration_filename_lbl.setText(
+                str(os.path.basename(self.model.current_configuration.us_calibration_filename)))
+            self.widget.us_calibration_mode_lbl.setText(
+                self._cal_mode_tag(self.model.current_configuration, 'us'))
         else:
             self.widget.us_calibration_filename_lbl.setText('Select File...')
+            self.widget.us_calibration_mode_lbl.setText('')
 
+        self._sync_cal_file_info('us')
         self._sync_cal_frame_fields('us')
 
-        self.widget.us_standard_filename_lbl.setText(str(os.path.basename(self.model.current_configuration.us_standard_filename)))
+        _std = str(self.model.current_configuration.us_standard_filename)
+        self.widget.us_standard_filename_lbl.setText(os.path.basename(_std))
+        # Label shows the basename; the tooltip carries the full path.
+        self.widget.us_standard_filename_lbl.setToolTip(_std)
         self.widget.us_standard_rb.blockSignals(True)
         self.widget.us_standard_rb.setChecked(self.model.current_configuration.us_temperature_model.calibration_parameter.modus)
         self.widget.us_standard_rb.blockSignals(False)

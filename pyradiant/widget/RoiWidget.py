@@ -27,7 +27,9 @@ from PyQt6.QtGui import QIcon
 import pyqtgraph as pg
 from pyqtgraph.graphicsItems.ROI import Handle
 from pyqtgraph import ColorMap, HistogramLUTItem
-from .CustomWidgets import HorizontalSpacerItem, VerticalSpacerItem, DoubleSpinBoxAlignRight 
+from .CustomWidgets import (HorizontalSpacerItem, VerticalSpacerItem,
+                            DoubleSpinBoxAlignRight, cap_width, FIELD_WIDTH,
+                            tinted_group_box_style, ElidingLabel)
 #from .HistogramLUTItem import HistogramLUTItem
 
 from .Widgets import StatusBar
@@ -131,34 +133,29 @@ class RoiWidget(QtWidgets.QWidget):
         self._cross_mode_bg = {'ds': None, 'us': None}
 
         self.roi_gb = QtWidgets.QGroupBox('ROI (full-chip)')
-        self.roi_gb.setMaximumWidth(300)
         self._roi_v_bs_layout = QtWidgets.QVBoxLayout(self.roi_gb)
-
-        self._roi_gbs_layout = QtWidgets.QGridLayout()
-        self._roi_gbs_layout.setSpacing(2)
+        self._roi_v_bs_layout.setSpacing(2)
+        self._roi_v_bs_layout.setContentsMargins(6, 4, 6, 4)
+        self._roi_v_bs_layout.addWidget(roi_table_header())
         self.roi_gbs = []
         self.create_roi_gbs()
-        self._roi_v_bs_layout.addLayout(self._roi_gbs_layout)
 
         # Kinetics-strip ROI panel. Hidden by default; shown (and the
         # full-chip panel hidden) only when kinetics-interleaved data is
         # loaded. Values are strip-Y (== data-viewer coords) and edits
         # route through _update_img_roi_from_kin.
         self.roi_kin_gb = QtWidgets.QGroupBox('ROI (kinetics strip)')
-        self.roi_kin_gb.setMaximumWidth(300)
         self._roi_kin_v_layout = QtWidgets.QVBoxLayout(self.roi_kin_gb)
-        self._roi_kin_gbs_layout = QtWidgets.QGridLayout()
-        self._roi_kin_gbs_layout.setSpacing(2)
-        self.roi_kin_gbs = []
-        for ind in range(self.roi_num):
-            row = ind % 2
-            col = ind // 2
+        self._roi_kin_v_layout.setSpacing(2)
+        self._roi_kin_v_layout.setContentsMargins(6, 4, 6, 4)
+        self._roi_kin_v_layout.addWidget(roi_table_header())
+        self.roi_kin_gbs = [None] * self.roi_num
+        for ind in ROI_ROW_ORDER[:self.roi_num]:
             kgb = RoiGroupBox(self.roi_titles[ind], self.roi_colors[ind])
             kgb.roi_txt_changed.connect(
                 partial(self._update_img_roi_from_kin, ind))
-            self.roi_kin_gbs.append(kgb)
-            self._roi_kin_gbs_layout.addWidget(kgb, row, col)
-        self._roi_kin_v_layout.addLayout(self._roi_kin_gbs_layout)
+            self.roi_kin_gbs[ind] = kgb
+            self._roi_kin_v_layout.addWidget(kgb)
         self.roi_kin_gb.setVisible(False)
         # (Old bg-mode checkboxes removed — replaced by BackgroundSubtractionGB
         # in TemperatureWidget's settings panel.)
@@ -178,13 +175,18 @@ class RoiWidget(QtWidgets.QWidget):
       
 
     def create_roi_gbs(self):
-        
-        for ind in range(self.roi_num):
-            row = ind % 2
-            col = ind // 2
-            self.roi_gbs.append(RoiGroupBox(self.roi_titles[ind], self.roi_colors[ind]))
-            self.roi_gbs[-1].roi_txt_changed.connect(partial(self._update_img_roi, ind))
-            self._roi_gbs_layout.addWidget(self.roi_gbs[-1], row, col)
+        """Build the ROI rows.
+
+        `roi_gbs` stays indexed by ROI number (0=DS, 1=US, 2=bg DS, 3=bg US)
+        because every caller indexes it that way; only the order the rows
+        are added to the layout follows ROI_ROW_ORDER.
+        """
+        self.roi_gbs = [None] * self.roi_num
+        for ind in ROI_ROW_ORDER[:self.roi_num]:
+            gb = RoiGroupBox(self.roi_titles[ind], self.roi_colors[ind])
+            gb.roi_txt_changed.connect(partial(self._update_img_roi, ind))
+            self.roi_gbs[ind] = gb
+            self._roi_v_bs_layout.addWidget(gb)
 
     def create_signals(self):
         self.img_widget.rois_changed.connect(self._update_roi_gbs)
@@ -723,57 +725,113 @@ class wavelengthRangeGB(QtWidgets.QGroupBox):
         self.wl_end= IntegerTextField('0')
         self._layout.addWidget(self.wl_end,0,3)
         
-        self.setMaximumWidth(300)
 
-class RoiGroupBox(QtWidgets.QGroupBox):
+# --- ROI table geometry -----------------------------------------------------
+#
+# The four ROIs used to be four framed group boxes in a 2x2 grid: 280 px wide
+# and nine rows tall, in a sidebar that only has ~264 px to give. They are now
+# one row each in a single table. Fixed column widths (rather than a shared
+# QGridLayout) keep the columns aligned while letting a whole row be hidden
+# with setVisible(), which single-sided mode relies on.
+ROI_SWATCH_W = 10
+ROI_FIELD_W = 58
+ROI_COUNT_W = 32
+#: Row names the column has to be able to show in full.
+ROI_ROW_NAMES = ('Downstream', 'Upstream', 'Bg (DS)', 'Bg (US)')
+
+
+def roi_label_width():
+    """Width of the ROI name column, measured rather than guessed.
+
+    A hard-coded number is wrong as soon as the theme or the UI font size
+    changes -- 74 px fitted 'Downstream' in the test harness's 9 pt font and
+    elided it to 'Downstre...' under the app's actual theme. Ask the font.
+    """
+    metrics = QtGui.QFontMetrics(QtWidgets.QApplication.font())
+    return max(metrics.horizontalAdvance(name)
+               for name in ROI_ROW_NAMES) + 8
+
+
+def roi_name_column_width():
+    """Swatch + gap + name, i.e. the whole first column."""
+    return ROI_SWATCH_W + 3 + roi_label_width()
+#: Display order of the rows, by ROI index (0=DS, 1=US, 2=bg DS, 3=bg US):
+#: each signal ROI followed by its own background.
+ROI_ROW_ORDER = (0, 2, 1, 3)
+
+
+def roi_table_header():
+    """Column headings sized to match the rows below them."""
+    header = QtWidgets.QWidget()
+    layout = QtWidgets.QHBoxLayout(header)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(3)
+    spacer = QtWidgets.QLabel('')
+    spacer.setFixedWidth(roi_name_column_width())
+    layout.addWidget(spacer)
+    for text, width in (('Start', ROI_FIELD_W), ('End', ROI_FIELD_W),
+                        ('n', ROI_COUNT_W)):
+        lbl = QtWidgets.QLabel(text)
+        lbl.setFixedWidth(width)
+        lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight
+                         | QtCore.Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(lbl)
+    layout.addStretch(1)
+    return header
+
+
+class RoiGroupBox(QtWidgets.QWidget):
+    """One ROI as a single table row: name, Start, End, n.
+
+    Despite the name -- kept so the rest of this module and its many
+    ``roi_gbs[i].y_min_txt`` call sites are untouched -- this is no longer a
+    group box. The ROI's colour, which used to be the box frame, is now the
+    row label's text colour.
+    """
     roi_txt_changed = QtCore.pyqtSignal(list)
 
     def __init__(self, title, color):
-        super(RoiGroupBox, self).__init__(title)
+        super(RoiGroupBox, self).__init__()
         self.color = color
-        self._layout = QtWidgets.QVBoxLayout()
-        self._grid_layout = QtWidgets.QGridLayout()
-        self._grid_layout.setSpacing(2)
-        self._layout.addLayout(self._grid_layout)
+        self._layout = QtWidgets.QHBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(3)
 
+        # X limits are not shown -- they are whole-width for every ROI --
+        # but they are still the value store get_roi_limits() reads from.
         self.x_min_txt = IntegerSpinBox()
         self.x_max_txt = IntegerSpinBox()
         self.y_min_txt = IntegerSpinBox()
         self.y_max_txt = IntegerSpinBox()
-        self.y_n_txt = IntegerTextField()
-        self.y_n_txt.setReadOnly(True)
-        
-        self.y_min_txt.setMaximumWidth(70)
-        self.y_max_txt.setMaximumWidth(70)
-        self.y_n_txt.setMaximumWidth(70)
+        # Read-only derived count: a label, not a field, so it does not look
+        # editable and does not cost a field's width.
+        self.y_n_txt = QtWidgets.QLabel('')
+        self.y_n_txt.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight
+                                  | QtCore.Qt.AlignmentFlag.AlignVCenter)
 
-        
-        #self._grid_layout.addWidget(CenteredQLabel('Row:'), 1, 0)
-        self._start_lbl = QtWidgets.QLabel('Start:')
-        self._end_lbl = QtWidgets.QLabel('End:')
-        self._n_lbl = QtWidgets.QLabel('n:')
-        self._start_lbl.setMaximumWidth(70)
-        self._end_lbl.setMaximumWidth(70)
-        self._n_lbl.setMaximumWidth(70)
-        self._grid_layout.addWidget(self._start_lbl, 0, 0)
-        self._grid_layout.addWidget(self._end_lbl, 1, 0)
-        self._grid_layout.addWidget(self._n_lbl, 2, 0)
-        self._grid_layout.addWidget(self.y_min_txt, 0, 1)
-        self._grid_layout.addWidget(self.y_max_txt, 1, 1)
-        self._grid_layout.addWidget(self.y_n_txt, 2, 1)
+        # The ROI colour used to be the box frame. As coloured label text it
+        # is hard to read against a light background, so it becomes a swatch
+        # and the name stays in the normal text colour -- legible whatever
+        # the system theme is, and it still matches the overlay on the image.
+        self.color_swatch = QtWidgets.QLabel()
+        self.color_swatch.setFixedSize(ROI_SWATCH_W, ROI_SWATCH_W)
+        self.color_swatch.setStyleSheet(
+            'background-color: rgb{0}; border-radius: 2px;'.format(self.color))
 
+        self.title_lbl = ElidingLabel(
+            title, mode=QtCore.Qt.TextElideMode.ElideRight)
+        self.title_lbl.setToolTip(title)
 
-        #self._grid_layout.addWidget(CenteredQLabel('X:'), 1, 0)
-        #self._grid_layout.addWidget(self.x_min_txt, 3, 1)
-        #self._grid_layout.addWidget(self.x_max_txt, 4, 1)
+        self._layout.addWidget(self.color_swatch)
+        for widget, width in ((self.title_lbl, roi_label_width()),
+                              (self.y_min_txt, ROI_FIELD_W),
+                              (self.y_max_txt, ROI_FIELD_W),
+                              (self.y_n_txt, ROI_COUNT_W)):
+            widget.setFixedWidth(width)
+            self._layout.addWidget(widget)
+        self._layout.addStretch(1)
 
-        self.setLayout(self._layout)
-        style_str = "color: rgb{0}; border: 1px solid rgb{0};".format(self.color)
-        self.setStyleSheet('QGroupBox {' + style_str + '}')
-        '''self.setMaximumWidth(150)
-        self.setMinimumWidth(150)'''
         self.create_signals()
-     
 
     def create_signals(self):
         self.x_min_txt.valueChanged.connect(partial(self._roi_txt_changed, self.x_min_txt))
@@ -825,33 +883,28 @@ class CalRoiPanel(QtWidgets.QGroupBox):
     signal_edited = QtCore.pyqtSignal(str, list)  # (side, [x0,x1,y0,y1])
     bg_edited = QtCore.pyqtSignal(str, list)
 
-    _TITLES = ('Downstream (cal)', 'Upstream (cal)',
-               'Background DS (cal)', 'Background US (cal)')
+    # Short labels: the panel title already says these are the cal ROIs.
+    _TITLES = ('Downstream', 'Upstream', 'Bg (DS)', 'Bg (US)')
     _COLORS = ((255, 215, 0), (255, 111, 97),
                (151, 135, 50), (157, 60, 50))
     _SIDES = ('ds', 'us', 'ds', 'us')
 
     def __init__(self, *args, **kwargs):
         super().__init__('Cal ROIs')
-        self._layout = QtWidgets.QVBoxLayout()
-        self._grid = QtWidgets.QGridLayout()
-        self._grid.setSpacing(2)
-        self.gbs = []
-        for ind in range(4):
+        self._layout = QtWidgets.QVBoxLayout(self)
+        self._layout.setSpacing(2)
+        # Tight margins: this panel is a group box nested inside the
+        # Intensity calibration group box, so its padding is charged twice.
+        self._layout.setContentsMargins(2, 4, 2, 4)
+        self._layout.addWidget(roi_table_header())
+        self.gbs = [None] * 4
+        for ind in ROI_ROW_ORDER:
             gb = RoiGroupBox(self._TITLES[ind], self._COLORS[ind])
-            row, col = ind % 2, ind // 2
-            self._grid.addWidget(gb, row, col)
-            self.gbs.append(gb)
+            self._layout.addWidget(gb)
+            self.gbs[ind] = gb
             side = self._SIDES[ind]
-            if ind in (0, 1):
-                gb.roi_txt_changed.connect(
-                    partial(self._on_edit, ind, side, is_bg=False))
-            else:
-                gb.roi_txt_changed.connect(
-                    partial(self._on_edit, ind, side, is_bg=True))
-        self._layout.addLayout(self._grid)
-        self.setLayout(self._layout)
-        self.setMaximumWidth(300)
+            gb.roi_txt_changed.connect(
+                partial(self._on_edit, ind, side, is_bg=ind in (2, 3)))
         # Per-cell editable flag; guards signal emission when we're only
         # displaying (non-cross-mode or absent cal).
         self._editable = [False] * 4
@@ -1061,8 +1114,12 @@ class RoiSpectraWidget(QtWidgets.QWidget):
         self._plots_widget_layout = QtWidgets.QHBoxLayout(self.plots_widget)
         self._plots_widget_layout.setContentsMargins(0, 0, 0, 0)
         self._plots_widget_layout.setSpacing(0)
-        self._plots_widget_layout.addWidget(self._pg_ds_layout_widget)
-        self._plots_widget_layout.addWidget(self._pg_us_layout_widget)
+        # Equal stretch keeps DS and US the same width. Without it the split
+        # follows sizeHint, and a pyqtgraph view's sizeHint is just its
+        # current size — so after a single->dual switch (DS had the full
+        # row) the old widths stuck. Matches TemperatureSpectrumWidget.
+        self._plots_widget_layout.addWidget(self._pg_ds_layout_widget, 1)
+        self._plots_widget_layout.addWidget(self._pg_us_layout_widget, 1)
         
         self._layout.addWidget(self.plots_widget)
 

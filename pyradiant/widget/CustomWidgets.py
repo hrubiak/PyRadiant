@@ -21,6 +21,61 @@ from math import floor, log10
 import os
 from .. import icons_path
 
+# --- Layout vocabulary ------------------------------------------------------
+#
+# Clipping crept into this GUI because width was decided ad hoc: every group
+# box in the settings sidebar carried its own setMaximumWidth(300) and every
+# numeric field its own setMaximumWidth(70). Those numbers were measured once,
+# on one machine, with one font. Any panel whose content later grew past the
+# guess simply got cut off, and there was no single place to widen.
+#
+# The rules now are:
+#   * panels claim no width of their own — they follow the sidebar column,
+#     whose size lives here and is user-draggable;
+#   * a width cap is a *preference*, applied through cap_width() so content
+#     always wins over the number;
+#   * text that can be arbitrarily long (file names) uses ElidingLabel, which
+#     shortens with an ellipsis and keeps the full text in its tooltip.
+
+#: Fixed width of the settings sidebar, scroll bar included. It is pinned
+#: rather than resizable on purpose: the panel is meant to be unobtrusive
+#: enough to leave open, so it never grows at the plots' expense. Treat it
+#: as a budget -- if a panel does not fit, reflow the panel.
+SIDEBAR_WIDTH = 320
+#: Preferred width of a short numeric entry (ROI rows, frame numbers).
+FIELD_WIDTH = 72
+
+
+def tinted_group_box_style(color):
+    """Stylesheet for a group box tinted to match the side/ROI it belongs to.
+
+    Setting any QGroupBox rule locally replaces the *whole* default look of
+    the box, including where Qt draws the title -- which is why these boxes
+    used to show their title struck through by the frame line. Anchoring the
+    title in the box's top margin puts it clear of the border again.
+
+    `color` is any CSS colour string, e.g. "rgb(255, 215, 0)".
+    """
+    return (
+        "QGroupBox {{ color: {c}; border: 1px solid {c};"
+        " border-radius: 4px; margin-top: 8px; padding-top: 4px; }}"
+        "QGroupBox::title {{ subcontrol-origin: margin;"
+        " subcontrol-position: top left; left: 8px; padding: 0 3px; }}"
+    ).format(c=color)
+
+
+def cap_width(widget, width=FIELD_WIDTH):
+    """Keep `widget` compact without ever cutting its content off.
+
+    Use in place of a bare ``setMaximumWidth``: the cap still applies in the
+    normal case, but if the widget's own size hint is larger -- a wider font,
+    a different platform style, longer text -- the hint wins instead of the
+    content being clipped. Returns the widget so it can be used inline.
+    """
+    widget.setMaximumWidth(max(width, widget.sizeHint().width()))
+    return widget
+
+
 class FlatButton(QtWidgets.QPushButton):
     def __init__(self, *args):
         super(FlatButton, self).__init__(*args)
@@ -92,6 +147,131 @@ class LabelAlignRight(QtWidgets.QLabel):
     def __init__(self, *args, **kwargs):
         super(LabelAlignRight, self).__init__(*args, **kwargs)
         self.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+
+
+class ElidingLabel(QtWidgets.QLabel):
+    """QLabel that shrinks long text to fit instead of clipping at the edge.
+
+    A plain QLabel in a narrow grid cell just cuts the text off mid-word with
+    no indication there is more, and its size hint fights the layout. This
+    keeps the full string (reachable via full_text() and, unless the caller
+    sets its own, the tooltip) and paints an elided version sized to the
+    current width, re-eliding on resize.
+
+    Elides in the middle by default: for a filename that keeps both the
+    leading timestamp and the extension visible, which is what identifies it.
+
+    With setWordWrap(True) nothing is elided — the text flows onto as many
+    lines as it needs and stays fully readable. Use that where the value
+    must be legible without hovering (a filename); keep eliding where it is
+    secondary detail the tooltip can carry.
+    """
+
+    def __init__(self, text='', mode=QtCore.Qt.TextElideMode.ElideMiddle,
+                 parent=None):
+        super(ElidingLabel, self).__init__(text, parent)
+        self._full_text = text or ''
+        self._elide_mode = mode
+        self._auto_tooltip = True
+        # Ignored horizontally: take the space the layout offers, never
+        # demand more on account of a long path.
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
+                           QtWidgets.QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+        self.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+
+    def full_text(self):
+        """The unabbreviated text, regardless of what is currently painted."""
+        return self._full_text
+
+    def setText(self, text):
+        self._full_text = text or ''
+        if self._auto_tooltip:
+            super(ElidingLabel, self).setToolTip(self._full_text)
+        self._apply_elide()
+
+    def setToolTip(self, text):
+        # An explicit tooltip wins over the automatic full-text one.
+        self._auto_tooltip = not text
+        super(ElidingLabel, self).setToolTip(
+            text if text else self._full_text)
+
+    def setElideMode(self, mode):
+        self._elide_mode = mode
+        self._apply_elide()
+
+    def setFixedWidth(self, width):
+        # The Ignored policy tells layouts "give me whatever is left", and
+        # QWidgetItem then reports a minimum of 0 -- so a pinned width would
+        # resize the widget but *not* reserve the space, and the next widget
+        # in the row would be placed on top of it. A caller pinning a width
+        # means it, so switch to a policy that holds the column open.
+        super(ElidingLabel, self).setFixedWidth(width)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed,
+                           self.sizePolicy().verticalPolicy())
+
+    def resizeEvent(self, event):
+        super(ElidingLabel, self).resizeEvent(event)
+        self._apply_elide()
+
+    def setWordWrap(self, on):
+        super(ElidingLabel, self).setWordWrap(on)
+        if on:
+            # Wrapping needs real height-for-width, which the Ignored policy
+            # suppresses; and a wrapped label never elides.
+            self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
+                               QtWidgets.QSizePolicy.Policy.Minimum)
+        self._apply_elide()
+
+    def _sync_wrapped_height(self):
+        """Reserve enough rows for the wrapped text.
+
+        QGridLayout does not resolve height-for-width for items spanning
+        columns, so a wrapped label gets a one-line cell and the overflow is
+        clipped. Pin the minimum height to what the text actually needs; the
+        layout then grows the row. Only written when it changes, so the
+        relayout this triggers cannot loop.
+        """
+        width = self.width()
+        if width <= 0:
+            return
+        needed = self.heightForWidth(width)
+        if needed > 0 and self.minimumHeight() != needed:
+            self.setMinimumHeight(needed)
+
+    def _apply_elide(self):
+        if self.wordWrap():
+            super(ElidingLabel, self).setText(self._full_text)
+            self._sync_wrapped_height()
+            return
+        width = max(0, self.width() - self.margin() * 2)
+        if width <= 0:
+            # Pre-layout: nothing sensible to elide against yet; resizeEvent
+            # will re-run this once a real width exists.
+            super(ElidingLabel, self).setText(self._full_text)
+            return
+        elided = self.fontMetrics().elidedText(
+            self._full_text, self._elide_mode, width)
+        super(ElidingLabel, self).setText(elided)
+
+    def heightForWidth(self, width):
+        if self.wordWrap():
+            return self.fontMetrics().boundingRect(
+                QtCore.QRect(0, 0, width, 0),
+                int(self.alignment()) | int(QtCore.Qt.TextFlag.TextWordWrap),
+                self._full_text).height()
+        return super(ElidingLabel, self).heightForWidth(width)
+
+    def hasHeightForWidth(self):
+        return self.wordWrap() or super(ElidingLabel, self).hasHeightForWidth()
+
+    def minimumSizeHint(self):
+        if self.wordWrap():
+            # Width 0 so a long unbroken path can never widen the panel;
+            # the height comes from _sync_wrapped_height's explicit minimum.
+            return QtCore.QSize(0, self.minimumHeight())
+        return super(ElidingLabel, self).minimumSizeHint()
 
 
 class ElidedLabel(QtWidgets.QLabel):

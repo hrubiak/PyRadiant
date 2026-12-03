@@ -76,7 +76,6 @@ class TLogController(QtCore.QObject):
         # hard-flush on folder change and shutdown.
         self._cfg_used: dict[str, set[int]] = {}
         self._cfg_debounce: dict[tuple[str, int], QtCore.QTimer] = {}
-        self._cfg_session_date: dict[tuple[str, int], str] = {}
         # Backup write counters — reported in stderr summaries so a long
         # beamline session can tell at a glance whether the mirror is
         # healthy. Reset per controller lifetime (which is per app run).
@@ -343,8 +342,6 @@ class TLogController(QtCore.QObject):
             return
         self._cfg_used.setdefault(folder, set()).add(idx)
         key = (folder, idx)
-        if key not in self._cfg_session_date:
-            self._cfg_session_date[key] = date.today().isoformat()
         timer = self._cfg_debounce.get(key)
         if timer is None:
             timer = QtCore.QTimer(self)
@@ -368,6 +365,38 @@ class TLogController(QtCore.QObject):
             timer.deleteLater()
             self._cfg_debounce.pop(key, None)
 
+    @staticmethod
+    def _archive_previous_backup(final_path: str) -> None:
+        """Move an earlier day's mirror aside before it gets overwritten.
+
+        `cfgN.trs` is the live mirror for a (data folder, config) pair and is
+        overwritten in place — that is what stops the folder growing a new
+        file on every run. When the mirror on disk was last written on an
+        earlier day it is first renamed to `cfgN_<that day>.trs`, so previous
+        states stay recoverable while the undated name always points at the
+        current one. Repeat writes on the same day just overwrite.
+        """
+        if not os.path.exists(final_path):
+            return
+        try:
+            written = date.fromtimestamp(os.path.getmtime(final_path)).isoformat()
+        except OSError:
+            return
+        if written == date.today().isoformat():
+            return
+        root, ext = os.path.splitext(final_path)
+        archive = f"{root}_{written}{ext}"
+        try:
+            os.replace(final_path, archive)
+        except OSError as exc:
+            # Not fatal: we would rather lose the archive copy than the
+            # fresh write that is about to land.
+            print(
+                f"[config_backup] could not archive {os.path.basename(final_path)} "
+                f"→ {os.path.basename(archive)}: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+
     def _write_config_backup(self, folder: str, idx: int) -> None:
         if not folder:
             return
@@ -377,9 +406,10 @@ class TLogController(QtCore.QObject):
             return
         if folder not in self._cfg_used or idx not in self._cfg_used[folder]:
             return
-        datestr = self._cfg_session_date.get((folder, idx), date.today().isoformat())
         subdir = os.path.join(folder, CONFIG_BACKUP_DIRNAME)
-        fname = f"cfg{idx + 1}_{datestr}.trs"
+        # One undated file per config per folder — the current one. Older
+        # days are kept beside it with a date suffix (_archive_previous_backup).
+        fname = f"cfg{idx + 1}.trs"
         final_path = os.path.join(subdir, fname)
         tmp_path = final_path + ".tmp"
         t0 = time.monotonic()
@@ -393,6 +423,9 @@ class TLogController(QtCore.QObject):
             # save_setting_copy: a backup write must not change which
             # settings file the live configuration thinks it has.
             cfg.save_setting_copy(tmp_path)
+            # Only once the new content is safely on disk — a failed write
+            # must not cost the user the previous mirror.
+            self._archive_previous_backup(final_path)
             os.replace(tmp_path, final_path)
             dt = time.monotonic() - t0
             self._cfg_backup_writes_ok += 1

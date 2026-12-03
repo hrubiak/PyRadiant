@@ -84,19 +84,26 @@ class TemperatureModel(QtCore.QObject):
             self.disconnect_models()
             self.configuration_ind = ind
             self.connect_models()
-            # Recompute spectra + fit on the newly-selected config against its
-            # current state, so a switch never leaves stale results visible.
-            # Without this, switching from a kinetics config back to a non-
-            # kinetics config required a PyRadiant restart before fits ran.
-            cfg = self.current_configuration
-            if cfg.data_img_file is not None:
-                from .temperature_pipeline import pipeline, Stage
-                pipeline.run(cfg, Stage.DATA_SPEC)
-            self.configuration_selected.emit(ind)
+            self._activate_current_configuration()
 
-            self.data_changed_signal.emit()
-            self.ds_calculations_changed.emit()
-            self.us_calculations_changed.emit()
+    def _activate_current_configuration(self):
+        """Refresh the newly-current configuration and tell every listener
+        (views, T-log, directory watcher) to rebind to it. Shared by
+        select_configuration and remove_configuration so both leave the GUI
+        in the same state."""
+        # Recompute spectra + fit on the newly-selected config against its
+        # current state, so a switch never leaves stale results visible.
+        # Without this, switching from a kinetics config back to a non-
+        # kinetics config required a PyRadiant restart before fits ran.
+        cfg = self.current_configuration
+        if cfg.data_img_file is not None:
+            from .temperature_pipeline import pipeline, Stage
+            pipeline.run(cfg, Stage.DATA_SPEC)
+        self.configuration_selected.emit(self.configuration_ind)
+
+        self.data_changed_signal.emit()
+        self.ds_calculations_changed.emit()
+        self.us_calculations_changed.emit()
 
     '''@property
     def working_directories(self):
@@ -129,7 +136,9 @@ class TemperatureModel(QtCore.QObject):
 
     def remove_configuration(self):
         """
-        Removes the currently selected configuration.
+        Removes the currently selected configuration and switches the view to
+        the next one in line (the one that slides into the removed slot), or
+        to the new last one if the removed configuration was last.
         """
         if len(self.configurations) == 1:
             return
@@ -139,7 +148,11 @@ class TemperatureModel(QtCore.QObject):
         if ind == len(self.configurations) or ind == -1:
             self.configuration_ind = len(self.configurations) - 1
         self.connect_models()
+        # Rebuild the selector buttons first (count changed), then run the
+        # same activation as a manual switch — otherwise the views and the
+        # T-log stay bound to the configuration that was just deleted.
         self.configuration_removed.emit(self.configuration_ind)
+        self._activate_current_configuration()
 
     def resolve_configuration_for_file(self, detector, is_kinetics):
         """Decide which configuration a newly-opened data file should load into.

@@ -126,7 +126,13 @@ class TemperatureSpectrumWidget(QtWidgets.QWidget):
         self._us_last_data = None
         self._ds_fit_x_range = None  # (xmin, xmax) or None
         self._us_fit_x_range = None
-        
+        # Mirrors set_mode(). In single-sided mode the controller stops
+        # refreshing the us side, so _us_last_data / us_mx keep whatever the
+        # previous (dual) configuration plotted. normalize_range must ignore
+        # them, or e.g. a 40k-count PI spectrum from config 1 pins a
+        # single-sided Photron spectrum from config 2 to the floor.
+        self._dual = True
+
         self.plots_widget = QtWidgets.QWidget()
         self._plots_widget_layout = QtWidgets.QGridLayout(self.plots_widget)
         self._plots_widget_layout.setContentsMargins(0, 0, 0, 0)
@@ -385,7 +391,9 @@ class TemperatureSpectrumWidget(QtWidgets.QWidget):
 
         candidates = []
         ds_windowed = _mx_in_range(self._ds_last_data, self._ds_fit_x_range)
-        us_windowed = _mx_in_range(self._us_last_data, self._us_fit_x_range)
+        # Single-sided: us cache is stale (see self._dual) — leave it out.
+        us_windowed = (_mx_in_range(self._us_last_data, self._us_fit_x_range)
+                       if self._dual else None)
         if ds_windowed is not None:
             candidates.append(ds_windowed)
         if us_windowed is not None:
@@ -393,7 +401,7 @@ class TemperatureSpectrumWidget(QtWidgets.QWidget):
         if candidates:
             mx = max(candidates)
         else:
-            mx = max(self.ds_mx, self.us_mx)
+            mx = max(self.ds_mx, self.us_mx) if self._dual else self.ds_mx
         if mx < 2:
             mx = 2
         self._us_view_box.setYRange(-1, mx)
@@ -558,6 +566,7 @@ class TemperatureSpectrumWidget(QtWidgets.QWidget):
     def set_mode(self, mode):
         """Show/hide the us-side subplot and retitle the ds subplot for single-sided mode."""
         dual = mode == 'dual'
+        self._dual = dual
         self._pg_us_layout_widget.setVisible(dual)
         # Equal-width columns in dual; collapse the empty column in single.
         # Both stretches must be set explicitly — leaving col 0 at default (0)

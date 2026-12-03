@@ -208,6 +208,13 @@ class TemperatureModelConfiguration(QtCore.QObject):
         self.ds_calibration_filename = None
         self.us_calibration_filename = None
 
+        # Provenance of each intensity-calibration file: when it was collected
+        # and the acquisition settings it was collected with. See
+        # _calibration_info_from_reader / _CAL_INFO_FIELDS. None = unknown
+        # (no cal loaded, or a .trs written before this was recorded).
+        self.ds_calibration_info = None
+        self.us_calibration_info = None
+
         self.use_insitu_data_background = True
         self.use_insitu_calibration_background = True
 
@@ -1146,6 +1153,77 @@ class TemperatureModelConfiguration(QtCore.QObject):
 
     # calibration image files:
     #########################################################################
+
+    # Provenance fields kept for each intensity-calibration file, and the
+    # .trs attr each one is stored under (attr name = 'cal_' + key). Declared
+    # once so _save_cal_info / _load_cal_info can't drift apart.
+    _CAL_INFO_FIELDS = {
+        'collected': str,         # ISO timestamp the cal was acquired
+        'collected_source': str,  # 'file' (from the header) or 'mtime'
+        'detector': str,
+        'exposure_time': float,   # seconds
+        'gain': float,
+        'grating': str,
+        'num_frames': int,
+        'readout_mode': str,
+    }
+
+    @staticmethod
+    def _calibration_info_from_reader(reader, filename):
+        """Capture what an intensity-calibration file is and how it was taken.
+
+        The reader itself does not survive a .trs round-trip — load_setting
+        rebuilds a bare DataModel from the stored pixels — so without this the
+        only thing left of the original acquisition is its path. Users
+        comparing several auto-saved configs need the collection date and the
+        acquisition settings to tell them apart.
+
+        Timestamp preference: the acquisition time from the file header
+        (SPE only), else the file's mtime. Which one it is is recorded in
+        'collected_source' so the UI never implies a precision it doesn't have.
+        """
+        info = {}
+
+        collected = getattr(reader, 'date_time', None)
+        if collected is not None:
+            try:
+                info['collected'] = collected.isoformat(timespec='seconds')
+                info['collected_source'] = 'file'
+            except (AttributeError, TypeError, ValueError):
+                collected = None
+        if collected is None:
+            try:
+                mtime = os.path.getmtime(filename)
+                info['collected'] = datetime.datetime.fromtimestamp(
+                    mtime).isoformat(timespec='seconds')
+                info['collected_source'] = 'mtime'
+            except OSError:
+                pass
+
+        detector = getattr(reader, 'detector', None)
+        if detector and str(detector).lower() not in ('unspecified', 'undetermined', 'na'):
+            info['detector'] = str(detector)
+        grating = getattr(reader, 'grating', None)
+        if grating:
+            info['grating'] = str(grating)
+        readout = getattr(reader, 'readout_mode', None)
+        if readout:
+            info['readout_mode'] = str(readout)
+        # SpeFile calls it EMIccd_gain; the other readers call it gain.
+        gain = getattr(reader, 'EMIccd_gain', None)
+        if gain is None:
+            gain = getattr(reader, 'gain', None)
+        for key, value in (('exposure_time', getattr(reader, 'exposure_time', None)),
+                           ('gain', gain),
+                           ('num_frames', getattr(reader, 'num_frames', None))):
+            if value is None:
+                continue
+            try:
+                info[key] = TemperatureModelConfiguration._CAL_INFO_FIELDS[key](value)
+            except (TypeError, ValueError):
+                pass
+        return info or None
+
     def load_ds_calibration_image(self, filename):
         # Get the extension
         _, file_extension = os.path.splitext(filename)
@@ -1157,8 +1235,10 @@ class TemperatureModelConfiguration(QtCore.QObject):
             self.ds_calibration_img_file = TifFile(filename, self._photron_coeffs())
 
         #self.ds_calibration_img_file = SpeFile(filename)
-        
+
         self.ds_calibration_filename = filename
+        self.ds_calibration_info = self._calibration_info_from_reader(
+            self.ds_calibration_img_file, filename)
         self._sync_cross_mode_rois()
         self.ds_set_calibration_data()
         self.dirty = True
@@ -1181,6 +1261,8 @@ class TemperatureModelConfiguration(QtCore.QObject):
 
         #self.us_calibration_img_file = SpeFile(filename)
         self.us_calibration_filename = filename
+        self.us_calibration_info = self._calibration_info_from_reader(
+            self.us_calibration_img_file, filename)
 
         self._sync_cross_mode_rois()
         self.us_set_calibration_data()
@@ -1225,6 +1307,7 @@ class TemperatureModelConfiguration(QtCore.QObject):
         function (response = 1). Corrected spectrum falls back to raw data."""
         self.ds_calibration_img_file = None
         self.ds_calibration_filename = None
+        self.ds_calibration_info = None
         self.ds_temperature_model.reset_calibration_data()
         # The frame range belonged to the stack we just dropped.
         self.ds_temperature_model.calibration_frames = [None, None]
@@ -1239,6 +1322,7 @@ class TemperatureModelConfiguration(QtCore.QObject):
         function (response = 1). Corrected spectrum falls back to raw data."""
         self.us_calibration_img_file = None
         self.us_calibration_filename = None
+        self.us_calibration_info = None
         self.us_temperature_model.reset_calibration_data()
         # The frame range belonged to the stack we just dropped.
         self.us_temperature_model.calibration_frames = [None, None]
@@ -1307,6 +1391,56 @@ class TemperatureModelConfiguration(QtCore.QObject):
             return
         image_dataset.attrs['cal_frame_start'] = int(start)
         image_dataset.attrs['cal_frame_end'] = int(end)
+
+    @classmethod
+    def _save_cal_info(cls, image_dataset, info):
+        """Persist an intensity-calibration file's provenance onto its image
+        dataset, one 'cal_<field>' attr per known field. Absent attrs on
+        reload mean "unknown", which is what every pre-existing .trs has."""
+        if not info:
+            return
+        for key, cast in cls._CAL_INFO_FIELDS.items():
+            value = info.get(key)
+            if value is None:
+                continue
+            try:
+                image_dataset.attrs['cal_' + key] = cast(value)
+            except (TypeError, ValueError):
+                pass
+
+    @classmethod
+    def _load_cal_info(cls, image_dataset):
+        """Restore provenance written by _save_cal_info. Returns None when the
+        .trs predates it, so callers can say 'unknown' rather than guess."""
+        attrs = image_dataset.attrs
+        info = {}
+        for key, cast in cls._CAL_INFO_FIELDS.items():
+            name = 'cal_' + key
+            if name not in attrs:
+                continue
+            try:
+                info[key] = cast(attrs[name])
+            except (TypeError, ValueError):
+                pass
+        return info or None
+
+    @staticmethod
+    def _apply_cal_info_to_stub(stub, info):
+        """Push the restored provenance onto the synthetic DataModel that
+        stands in for the cal reader after a .trs load.
+
+        Display-only: the only consumer of a cal file's readout_mode /
+        detector is the calibration panel's label (_cal_mode_tag), so this
+        just lets a reloaded config describe itself as accurately as a
+        freshly-loaded one."""
+        if not info or stub is None:
+            return
+        for key in ('detector', 'exposure_time', 'grating', 'num_frames',
+                    'readout_mode'):
+            if info.get(key) is not None:
+                setattr(stub, key, info[key])
+        if info.get('gain') is not None:
+            stub.gain = info['gain']
 
     @staticmethod
     def _load_cal_frames(image_dataset, side_model):
@@ -1454,6 +1588,10 @@ class TemperatureModelConfiguration(QtCore.QObject):
                 ds_group['image'].attrs['filename'] = self.ds_calibration_filename
                 ds_group['image'].attrs['x_calibration'] = self.ds_temperature_model._data_img_x_calibration
                 ds_group['image'].attrs['subtract_bg'] = self.use_insitu_data_background
+        # Provenance applies to both branches — unlike the frame range, it
+        # describes the source file rather than how the stack was reduced.
+        if 'image' in ds_group:
+            self._save_cal_info(ds_group['image'], self.ds_calibration_info)
 
         ds_group.attrs['identity_calibration'] = bool(
             self.ds_temperature_model._identity_calibration)
@@ -1513,6 +1651,8 @@ class TemperatureModelConfiguration(QtCore.QObject):
                 us_group['image'].attrs['filename'] = self.us_calibration_filename
                 us_group['image'].attrs['x_calibration'] = self.us_temperature_model._data_img_x_calibration
                 us_group['image'].attrs['subtract_bg'] = self.use_insitu_data_background
+        if 'image' in us_group:
+            self._save_cal_info(us_group['image'], self.us_calibration_info)
         us_group.attrs['identity_calibration'] = bool(
             self.us_temperature_model._identity_calibration)
         us_cal_dim = self._cal_image_dim('us')
@@ -1786,6 +1926,9 @@ class TemperatureModelConfiguration(QtCore.QObject):
             self.ds_calibration_img_file.x_calibration = self.x_calibration
             self.ds_calibration_img_file.filename = self.ds_calibration_filename
 
+            self.ds_calibration_info = self._load_cal_info(ds_group['image'])
+            self._apply_cal_info_to_stub(self.ds_calibration_img_file,
+                                         self.ds_calibration_info)
             # Must precede set_calibration_data — that call is what applies it.
             self._load_cal_frames(ds_group['image'], self.ds_temperature_model)
             self.ds_temperature_model.set_calibration_data(ds_img, x_calibration)
@@ -1794,6 +1937,7 @@ class TemperatureModelConfiguration(QtCore.QObject):
             self.ds_temperature_model.calibration_frames = [None, None]
             self.ds_calibration_filename = None
             self.ds_calibration_img_file = None
+            self.ds_calibration_info = None
 
         # DS ROIs — saved independently of whether an intensity calibration image
         # is present. Key them on the calibration-image dimension when we have
@@ -1854,6 +1998,7 @@ class TemperatureModelConfiguration(QtCore.QObject):
             us_img = us_group['image'][...]
 
             self.us_calibration_filename = us_group['image'].attrs['filename']
+            self.us_calibration_info = self._load_cal_info(us_group['image'])
             # Must precede set_calibration_data — that call is what applies it.
             self._load_cal_frames(us_group['image'], self.us_temperature_model)
             self.us_temperature_model.set_calibration_data(us_img,
@@ -1862,6 +2007,7 @@ class TemperatureModelConfiguration(QtCore.QObject):
             self.us_temperature_model.reset_calibration_data()
             self.us_temperature_model.calibration_frames = [None, None]
             self.us_calibration_filename = None
+            self.us_calibration_info = None
 
         # US ROIs — saved independently of whether an intensity calibration
         # image is present (same treatment as DS above).
@@ -1911,6 +2057,8 @@ class TemperatureModelConfiguration(QtCore.QObject):
             self.us_calibration_img_file.img = us_img
             self.us_calibration_img_file.x_calibration = self.x_calibration
             self.us_calibration_img_file.filename = self.us_calibration_filename
+            self._apply_cal_info_to_stub(self.us_calibration_img_file,
+                                         self.us_calibration_info)
         else:
             self.us_calibration_img_file = None
 

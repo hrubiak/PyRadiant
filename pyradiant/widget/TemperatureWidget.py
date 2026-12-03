@@ -22,11 +22,14 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QStyle
 from PyQt6.QtGui import QIcon
 import os
+from functools import partial
 from .TemperatureSpectrumWidget import TemperatureSpectrumWidget
 from .RoiWidget import RoiWidget, IntegerTextField, CalRoiPanel
 from .Widgets import FileGroupBox
 from .Widgets import OutputGroupBox, StatusBar
-from .CustomWidgets import HorizontalSpacerItem, VerticalSpacerItem
+from .CustomWidgets import (HorizontalSpacerItem, VerticalSpacerItem,
+                            ElidingLabel, cap_width, FIELD_WIDTH,
+                            SIDEBAR_WIDTH, tinted_group_box_style)
 
 from .. import resources_path
 
@@ -72,22 +75,35 @@ class TemperatureWidget(QtWidgets.QWidget):
         
         self.roi_settings_widget = QtWidgets.QWidget()
         self._roi_settings_widget_layout = QtWidgets.QVBoxLayout(self.roi_settings_widget)
-        self.roi_widget = RoiWidget(4, ['Downstream', 'Upstream', 'Background', 'Background'],
+        # 'Background' twice was unambiguous when each ROI had its own
+        # framed box next to its signal ROI; in a single table the rows need
+        # to say which side they belong to.
+        self.roi_widget = RoiWidget(4, ['Downstream', 'Upstream',
+                                        'Bg (DS)', 'Bg (US)'],
                                     roi_colors=[(255, 215, 0), (255, 111, 97),(151, 135, 50), (157,  60, 50)])
         self._roi_settings_widget_layout.addWidget(self.roi_widget)
         
         # scroll area stuff
         self.scroll_area = QtWidgets.QScrollArea()
         self.scroll_area.setStyleSheet("QScrollArea { border: 0px;}")
-        self.scroll_area.setMaximumWidth(320)
-        self.scroll_area.setMinimumWidth(320)
-        
+        # The sidebar is a fixed-width column, deliberately: it is meant to
+        # be unobtrusive enough to leave open, and a draggable edge invites
+        # it to grow. Nothing may widen it -- panels that do not fit are the
+        # panels to fix. SIDEBAR_WIDTH is the single place to change it.
+        self.scroll_area.setMinimumWidth(SIDEBAR_WIDTH)
+        self.scroll_area.setMaximumWidth(SIDEBAR_WIDTH)
+        # No horizontal scrolling, ever. Sideways scrolling to reach a
+        # control is worse than the control being narrower, and a scroll bar
+        # appearing would only hide the real problem -- a panel that has
+        # outgrown the budget. tests/measure_sidebar_budget.py is what
+        # catches that instead.
+        self.scroll_area.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
         self.other_settings_widget = QtWidgets.QWidget()
         self.scroll_area.setWidget(self.other_settings_widget)
         self.scroll_area.setWidgetResizable(True)
 
-        
-        self.other_settings_widget.setMaximumWidth(300)
         self._other_settings_widget_layout = QtWidgets.QVBoxLayout(self.other_settings_widget)
 
         self.side_bar_close_btn_widget = QtWidgets.QWidget()
@@ -152,9 +168,25 @@ class TemperatureWidget(QtWidgets.QWidget):
         self._other_settings_widget_layout.addWidget(self.filter_section)
         self._other_settings_widget_layout.addWidget(self.t_function_type_section)
         
-        self._other_settings_widget_layout.addWidget(self.epics_gb)
-        self._other_settings_widget_layout.addWidget(self.zmq_gb)
-        self._other_settings_widget_layout.addWidget(self.epicslogger_gb)
+        # EPICS / ZMQ / epicsLogger are setup-time panels and the two widest
+        # things the sidebar had to carry. They move into a Connections
+        # dialog; the sidebar keeps a one-line status summary.
+        self.connections_dialog = ConnectionsDialog(
+            [('EPICS', self.epics_gb),
+             ('ZMQ Worker', self.zmq_gb),
+             ('epicsLogger', self.epicslogger_gb)],
+            parent=self)
+        self.connections_gb = ConnectionsGB([
+            ('EPICS', [self.epics_gb.epics_publish_indicator,
+                       self.epics_gb.monitor_folder_indicator,
+                       self.epics_gb.ad_indicator]),
+            ('ZMQ', [self.zmq_gb.status_indicator]),
+            ('Log', [self.epicslogger_gb.status_indicator,
+                     self.epicslogger_gb.publish_indicator]),
+        ])
+        self.connections_gb.configure_btn.clicked.connect(
+            self.show_connections_dialog)
+        self._other_settings_widget_layout.addWidget(self.connections_gb)
         self._other_settings_widget_layout.addSpacerItem(VerticalSpacerItem())
         
         self._settings_widget_layout.addWidget(self.roi_settings_widget)
@@ -173,8 +205,8 @@ class TemperatureWidget(QtWidgets.QWidget):
 
         self.splitter_horizontal.addWidget(self.left_widget)
         self.splitter_horizontal.addWidget(self.scroll_area)
-        
-        
+
+
 
         self.setLayout(self._main_layout)
 
@@ -185,11 +217,21 @@ class TemperatureWidget(QtWidgets.QWidget):
 
         self.side_bar_close_btn.clicked.connect(self.hide_right_panel)
 
+    def show_connections_dialog(self):
+        self.connections_dialog.show()
+        self.connections_dialog.raise_()
+        self.connections_dialog.activateWindow()
+
     def hide_right_panel(self):
         self.splitter_horizontal.setSizes([self.splitter_horizontal.width(), 0])
 
     def show_right_panel(self):
-        self.splitter_horizontal.setSizes([self.splitter_horizontal.width() - self.scroll_area.width(), self.scroll_area.width()])
+        # Restore at the fixed sidebar width. The old version read
+        # scroll_area.width(), which is 0 while collapsed, so "show" after
+        # "hide" restored nothing.
+        total = self.splitter_horizontal.width()
+        self.splitter_horizontal.setSizes(
+            [max(0, total - SIDEBAR_WIDTH), SIDEBAR_WIDTH])
 
     def apply_measurement_mode(self, mode):
         """Show/hide every us-side sub-widget for single-sided mode.
@@ -260,6 +302,10 @@ class TemperatureWidget(QtWidgets.QWidget):
         self.clear_us_calibration_file_btn = self.calibration_section.upstream_gb.clear_file_btn
         self.ds_calibration_filename_lbl = self.calibration_section.downstream_gb.file_lbl
         self.us_calibration_filename_lbl = self.calibration_section.upstream_gb.file_lbl
+        self.ds_calibration_fileinfo_lbl = self.calibration_section.downstream_gb.file_info_lbl
+        self.us_calibration_fileinfo_lbl = self.calibration_section.upstream_gb.file_info_lbl
+        self.ds_calibration_mode_lbl = self.calibration_section.downstream_gb.file_mode_lbl
+        self.us_calibration_mode_lbl = self.calibration_section.upstream_gb.file_mode_lbl
         self.ds_calibration_start_frame = self.calibration_section.downstream_gb.start_frame
         self.us_calibration_start_frame = self.calibration_section.upstream_gb.start_frame
         self.ds_calibration_end_frame = self.calibration_section.downstream_gb.end_frame
@@ -400,28 +446,155 @@ class TemperatureFileNavigation(QtWidgets.QWidget):
 
 
 class StatusIndicator(QtWidgets.QLabel):
+    """A coloured connection dot.
+
+    Reports its state so a summary dot elsewhere can follow it: the
+    connection panels themselves live in the Connections dialog now, but the
+    sidebar still has to show at a glance whether anything is live.
+    """
+
+    state_changed = QtCore.pyqtSignal(str)
+
     _STYLE = "background-color: {color}; border-radius: 5px;"
+    _STATES = {
+        'active':   ("#4DDECD", "Connected"),
+        'inactive': ("#505050", "Not connected"),
+        'error':    ("#FF5555", "Connection failed"),
+        'ready':    ("#F0A500",
+                     "Socket ready — awaiting confirmation from remote"),
+    }
+    #: Which state wins when several are summarised into one dot.
+    PRIORITY = ('error', 'active', 'ready', 'inactive')
 
     def __init__(self):
         super().__init__()
         self.setFixedSize(10, 10)
+        self._state = None
         self.set_inactive()
 
+    def state(self):
+        return self._state
+
+    def set_state(self, state):
+        color, tip = self._STATES[state]
+        self.setStyleSheet(self._STYLE.format(color=color))
+        self.setToolTip(tip)
+        if state != self._state:
+            self._state = state
+            self.state_changed.emit(state)
+
     def set_active(self):
-        self.setStyleSheet(self._STYLE.format(color="#4DDECD"))
-        self.setToolTip("Connected")
+        self.set_state('active')
 
     def set_inactive(self):
-        self.setStyleSheet(self._STYLE.format(color="#505050"))
-        self.setToolTip("Not connected")
+        self.set_state('inactive')
 
     def set_error(self):
-        self.setStyleSheet(self._STYLE.format(color="#FF5555"))
-        self.setToolTip("Connection failed")
+        self.set_state('error')
 
     def set_ready(self):
-        self.setStyleSheet(self._STYLE.format(color="#F0A500"))
-        self.setToolTip("Socket ready — awaiting confirmation from remote")
+        self.set_state('ready')
+
+
+class ConnectionsDialog(QtWidgets.QDialog):
+    """Holds the EPICS / ZMQ / epicsLogger panels, one per tab.
+
+    These are setup-time controls, not per-measurement ones, and together
+    they were about a third of the settings sidebar's length as well as the
+    two widest things in it. They keep their original widget objects — only
+    their parent changes — so every controller connection is untouched.
+    """
+
+    def __init__(self, panels, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('Connections')
+        self._tab_of = {}
+        layout = QtWidgets.QVBoxLayout(self)
+        self.tabs = QtWidgets.QTabWidget()
+        for title, panel in panels:
+            # The panels are group boxes; inside a tab the extra frame and
+            # the repeated title are just noise.
+            panel.setFlat(True)
+            panel.setTitle('')
+            page = QtWidgets.QWidget()
+            page_layout = QtWidgets.QVBoxLayout(page)
+            page_layout.addWidget(panel)
+            page_layout.addStretch(1)
+            self.tabs.addTab(page, title)
+            self._tab_of[panel] = self.tabs.count() - 1
+        layout.addWidget(self.tabs)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_tab_availability()
+
+    def _sync_tab_availability(self):
+        """Grey out the tab of any panel that has hidden itself.
+
+        A panel hides itself when its service is unavailable — the EPICS
+        panel does when PyEpics is missing — and an empty page is worse than
+        a disabled tab. This is checked when the dialog opens rather than
+        watched per-event: a widget also receives a hide event when its tab
+        simply stops being the current one, which is indistinguishable here
+        and used to disable whichever tab the user navigated away from.
+        """
+        for panel, index in self._tab_of.items():
+            # isHidden() is True only for an explicit hide(), not for being
+            # on a tab that is not showing.
+            self.tabs.setTabEnabled(index, not panel.isHidden())
+
+
+class ConnectionsGB(QtWidgets.QGroupBox):
+    """Sidebar stand-in for the Connections dialog: one dot per service.
+
+    Each dot mirrors the indicators of the panel it stands for, so the
+    at-a-glance state the sidebar used to give survives without the panels
+    themselves taking up room.
+    """
+
+    def __init__(self, groups):
+        """`groups` is [(short label, [StatusIndicator, ...]), ...]."""
+        super().__init__('Connections')
+        # Two lines: the dots on one, the button on the next. On a single
+        # line the three labelled dots plus the button were wider than the
+        # sidebar once the theme's padding was taken into account.
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(4)
+
+        dots_row = QtWidgets.QHBoxLayout()
+        dots_row.setSpacing(4)
+        self.dots = {}
+        for label, sources in groups:
+            dot = StatusIndicator()
+            self.dots[label] = dot
+            dots_row.addWidget(dot)
+            dots_row.addWidget(QtWidgets.QLabel(label))
+            dots_row.addSpacing(6)
+            for source in sources:
+                source.state_changed.connect(
+                    partial(self._refresh, dot, tuple(sources)))
+            self._refresh(dot, tuple(sources))
+        dots_row.addStretch(1)
+        layout.addLayout(dots_row)
+
+        self.configure_btn = QtWidgets.QPushButton('Configure…')
+        layout.addWidget(self.configure_btn)
+
+    @staticmethod
+    def _refresh(dot, sources, _state=None):
+        """Show the most notable state among the panel's own indicators."""
+        states = {s.state() for s in sources}
+        for candidate in StatusIndicator.PRIORITY:
+            if candidate in states:
+                dot.set_state(candidate)
+                return
+        dot.set_inactive()
 
 
 class EPICSGroupBox(QtWidgets.QGroupBox):
@@ -581,7 +754,6 @@ class ZmqWorkerGroupBox(QtWidgets.QGroupBox):
         self._layout.addWidget(self.last_result_txt, 10, 0, 1, 2)
 
         self.setLayout(self._layout)
-        self.setMaximumWidth(300)
 
 
 class EpicsLoggerGroupBox(QtWidgets.QGroupBox):
@@ -691,7 +863,6 @@ class EpicsLoggerGroupBox(QtWidgets.QGroupBox):
         self._layout.addWidget(self.last_payload_txt, 10, 0, 1, 2)
 
         self.setLayout(self._layout)
-        self.setMaximumWidth(300)
 
 
 class MultiFrameOutputGroupBox(QtWidgets.QGroupBox):
@@ -732,12 +903,12 @@ class MultiFrameOutputGroupBox(QtWidgets.QGroupBox):
         self.range_start_sb = QtWidgets.QSpinBox()
         self.range_start_sb.setMinimum(0)
         self.range_start_sb.setMaximum(0)
-        self.range_start_sb.setMinimumWidth(70)
+        self.range_start_sb.setMinimumWidth(FIELD_WIDTH)
         self.range_start_sb.setToolTip("First frame index (0-based, inclusive).")
         self.range_end_sb = QtWidgets.QSpinBox()
         self.range_end_sb.setMinimum(0)
         self.range_end_sb.setMaximum(0)
-        self.range_end_sb.setMinimumWidth(70)
+        self.range_end_sb.setMinimumWidth(FIELD_WIDTH)
         self.range_end_sb.setToolTip("Last frame index (0-based, inclusive).")
         range_row = QtWidgets.QWidget()
         range_row_layout = QtWidgets.QHBoxLayout(range_row)
@@ -767,7 +938,6 @@ class MultiFrameOutputGroupBox(QtWidgets.QGroupBox):
         self._layout.addWidget(self.error_metric_cb, 2, 1)
 
         self.setLayout(self._layout)
-        self.setMaximumWidth(300)
 
 
 class SettingsGroupBox(QtWidgets.QGroupBox):
@@ -777,8 +947,12 @@ class SettingsGroupBox(QtWidgets.QGroupBox):
         self._layout = QtWidgets.QVBoxLayout()
    
         self.settings_cb = QtWidgets.QComboBox()
-        '''self.settings_cb.setMinimumWidth(250)
-        self.settings_cb.setMaximumWidth(250)'''
+        # Saved-settings names are arbitrarily long file names. Without this
+        # the combo sizes itself to the longest one in the folder and drags
+        # the whole sidebar wider; the drop-down still lists them in full.
+        self.settings_cb.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.settings_cb.setMinimumContentsLength(12)
         
         self._btns_layout = QtWidgets.QHBoxLayout()
         self.load_setting_btn = QtWidgets.QPushButton("Load")
@@ -800,7 +974,6 @@ class SettingsGroupBox(QtWidgets.QGroupBox):
 
 
         self.setLayout(self._layout)
-        self.setMaximumWidth(300)
 
 
 class KineticsGB(QtWidgets.QGroupBox):
@@ -899,7 +1072,6 @@ class KineticsGB(QtWidgets.QGroupBox):
         self._layout.addLayout(info)
 
         self.setLayout(self._layout)
-        self.setMaximumWidth(300)
         self.hide()
 
     def apply_kinetics_state(self, mode, info, q_ds, q_us, override=None):
@@ -960,7 +1132,6 @@ class MeasurementModeGB(QtWidgets.QGroupBox):
         self._layout.addWidget(self.dual_mode_rb)
         self._layout.addWidget(self.single_mode_rb)
         self.setLayout(self._layout)
-        self.setMaximumWidth(300)
 
 
 class WavelengthCalibrationGB(QtWidgets.QGroupBox):
@@ -987,7 +1158,6 @@ class WavelengthCalibrationGB(QtWidgets.QGroupBox):
         self._layout.addWidget(self.file_lbl, 1)
         self._layout.addWidget(self.clear_btn)
         self.setLayout(self._layout)
-        self.setMaximumWidth(300)
 
 
 class CameraModeGB(QtWidgets.QGroupBox):
@@ -1019,90 +1189,106 @@ class CameraModeGB(QtWidgets.QGroupBox):
             'controls.')
         self._layout.addWidget(self.mode_combo)
         self.setLayout(self._layout)
-        self.setMaximumWidth(300)
 
 
-class BackgroundSubtractionGB(QtWidgets.QGroupBox):
-    """Per-configuration background subtraction mode with optional prerecorded dark.
+class _DarkSubtractionGB(QtWidgets.QGroupBox):
+    """Shared layout for the two background-subtraction panels.
 
-    Modes:
-      * In-situ ROI  — sum a per-side ROI on the same frame (indices 2/3).
-      * Prerecorded dark — subtract a stored dark image per side, scaled by the
-        manual × spinbox.
-      * Hybrid (auto-scaled dark) — subtract a stored dark image per side,
-        auto-scaled by mean(bg-ROI on current image) / mean(same bg-ROI on
-        dark image). Manual × spinbox is inactive.
-      * Off — no subtraction.
+    Both panels are a mode selector plus a per-side prerecorded-dark row, so
+    they are built once here; the subclasses only differ in title and in
+    which modes they offer.
 
-    Dark-file rows (DS + US) are shown in Prerecorded and Hybrid modes. In
-    single-sided measurement mode the US row is hidden (see
-    TemperatureWidget.apply_measurement_mode).
+    The dark row is laid out on two lines per side rather than one. On one
+    line it was label + two buttons + file name + scale spin box, which
+    needed 390 px -- by itself the widest thing in a 300 px sidebar. Split
+    across two lines it needs about 220.
     """
+
+    TITLE = ''
+    MODES = ()
+
     def __init__(self, *args, **kwargs):
-        super().__init__('Background subtraction')
+        super().__init__(self.TITLE)
         self._layout = QtWidgets.QGridLayout()
-        self._layout.setContentsMargins(6, 4, 6, 4)
+        # Tight margins: the cal variant of this panel is nested inside the
+        # Intensity calibration group box, where padding is charged twice.
+        self._layout.setContentsMargins(2, 4, 2, 4)
         self._layout.setHorizontalSpacing(6)
         self._layout.setVerticalSpacing(4)
+        self._layout.setColumnStretch(1, 1)
 
-        # Row 0: mode selector
         self._layout.addWidget(QtWidgets.QLabel('Mode:'), 0, 0)
         self.mode_combo = QtWidgets.QComboBox()
-        self.mode_combo.addItems(['In-situ ROI', 'Prerecorded dark', 'Hybrid (auto-scaled dark)', 'Kinetics trend', 'Off'])
-        self._layout.addWidget(self.mode_combo, 0, 1, 1, 4)
+        self.mode_combo.addItems(list(self.MODES))
+        # Don't let the longest mode name set the panel's width: the combo
+        # may be narrower than its items and elide, and the drop-down list
+        # still shows each name in full.
+        self.mode_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.mode_combo.setMinimumContentsLength(14)
+        self._layout.addWidget(self.mode_combo, 0, 1, 1, 2)
 
-        # Row 1: DS dark controls (visible only in prerecorded mode)
-        self._ds_label = QtWidgets.QLabel('DS:')
-        self.load_ds_dark_btn = QtWidgets.QPushButton('Load…')
-        self.clear_ds_dark_btn = QtWidgets.QPushButton('Clear')
-        self.ds_dark_filename_lbl = QtWidgets.QLabel('None')
-        self.ds_dark_filename_lbl.setStyleSheet('color: gray;')
-        self.ds_dark_scale_sb = QtWidgets.QDoubleSpinBox()
-        self.ds_dark_scale_sb.setDecimals(3)
-        self.ds_dark_scale_sb.setRange(0.0, 1e6)
-        self.ds_dark_scale_sb.setSingleStep(0.1)
-        self.ds_dark_scale_sb.setValue(1.0)
-        self.ds_dark_scale_sb.setPrefix('× ')
-        self.ds_dark_scale_sb.setMaximumWidth(90)
-        self._layout.addWidget(self._ds_label,           1, 0)
-        self._layout.addWidget(self.load_ds_dark_btn,    1, 1)
-        self._layout.addWidget(self.clear_ds_dark_btn,   1, 2)
-        self._layout.addWidget(self.ds_dark_filename_lbl,1, 3)
-        self._layout.addWidget(self.ds_dark_scale_sb,    1, 4)
-
-        # Row 2: US dark controls
-        self._us_label = QtWidgets.QLabel('US:')
-        self.load_us_dark_btn = QtWidgets.QPushButton('Load…')
-        self.clear_us_dark_btn = QtWidgets.QPushButton('Clear')
-        self.us_dark_filename_lbl = QtWidgets.QLabel('None')
-        self.us_dark_filename_lbl.setStyleSheet('color: gray;')
-        self.us_dark_scale_sb = QtWidgets.QDoubleSpinBox()
-        self.us_dark_scale_sb.setDecimals(3)
-        self.us_dark_scale_sb.setRange(0.0, 1e6)
-        self.us_dark_scale_sb.setSingleStep(0.1)
-        self.us_dark_scale_sb.setValue(1.0)
-        self.us_dark_scale_sb.setPrefix('× ')
-        self.us_dark_scale_sb.setMaximumWidth(90)
-        self._layout.addWidget(self._us_label,           2, 0)
-        self._layout.addWidget(self.load_us_dark_btn,    2, 1)
-        self._layout.addWidget(self.clear_us_dark_btn,   2, 2)
-        self._layout.addWidget(self.us_dark_filename_lbl,2, 3)
-        self._layout.addWidget(self.us_dark_scale_sb,    2, 4)
+        self._ds_widgets = self._add_dark_rows('ds', 'DS:', first_row=1)
+        self._us_widgets = self._add_dark_rows('us', 'US:', first_row=3)
 
         self.setLayout(self._layout)
-        self.setMaximumWidth(300)
-        self._set_dark_rows_visible(False)  # shown in prerecorded/hybrid only
+        self._dark_rows_on = False   # set by the mode selector
+        self._us_row_on = True       # cleared in single-sided measurement mode
+        self._apply_row_visibility()
+
+    def _add_dark_rows(self, side, title, first_row):
+        """Two grid rows for one side; returns the widgets to show/hide."""
+        label = QtWidgets.QLabel(title)
+        load_btn = QtWidgets.QPushButton('Load\u2026')
+        clear_btn = QtWidgets.QPushButton('Clear')
+        # Elides rather than widening the panel; full path in the tooltip.
+        filename_lbl = ElidingLabel('None')
+        filename_lbl.setStyleSheet('color: gray;')
+        scale_sb = QtWidgets.QDoubleSpinBox()
+        scale_sb.setDecimals(3)
+        # A spin box sizes itself to its widest possible value, so the old
+        # 1e6 ceiling cost 36 px of width to display "1000000.000" -- a dark
+        # scale factor that cannot occur (real ones are ~0.1-10). 1000x is
+        # still two orders of magnitude of headroom.
+        scale_sb.setRange(0.0, 1000.0)
+        scale_sb.setSingleStep(0.1)
+        scale_sb.setValue(1.0)
+        scale_sb.setPrefix('\u00d7 ')
+        cap_width(scale_sb, 90)
+
+        self._layout.addWidget(label, first_row, 0)
+        self._layout.addWidget(load_btn, first_row, 1)
+        self._layout.addWidget(clear_btn, first_row, 2)
+        self._layout.addWidget(filename_lbl, first_row + 1, 1)
+        self._layout.addWidget(scale_sb, first_row + 1, 2)
+
+        setattr(self, '_%s_label' % side, label)
+        setattr(self, 'load_%s_dark_btn' % side, load_btn)
+        setattr(self, 'clear_%s_dark_btn' % side, clear_btn)
+        setattr(self, '%s_dark_filename_lbl' % side, filename_lbl)
+        setattr(self, '%s_dark_scale_sb' % side, scale_sb)
+        return (label, load_btn, clear_btn, filename_lbl, scale_sb)
+
+    def _apply_row_visibility(self):
+        """Visibility is the conjunction of the two independent conditions.
+
+        They used to be applied by whichever setter ran last, so turning the
+        measurement mode to dual re-showed the US dark row even in a mode
+        with no dark file at all — leaving one orphan row under the mode
+        selector and no matching DS row.
+        """
+        for w in self._ds_widgets:
+            w.setVisible(self._dark_rows_on)
+        for w in self._us_widgets:
+            w.setVisible(self._dark_rows_on and self._us_row_on)
 
     def _set_dark_rows_visible(self, visible):
         """Show DS+US dark rows when a dark file is used (prerecorded or hybrid)."""
-        for w in (self._ds_label, self.load_ds_dark_btn, self.clear_ds_dark_btn,
-                  self.ds_dark_filename_lbl, self.ds_dark_scale_sb,
-                  self._us_label, self.load_us_dark_btn, self.clear_us_dark_btn,
-                  self.us_dark_filename_lbl, self.us_dark_scale_sb):
-            w.setVisible(visible)
+        self._dark_rows_on = bool(visible)
+        self._apply_row_visibility()
 
     def set_scale_spinboxes_enabled(self, enabled):
-        """Disable the manual × scale spinboxes when the auto-scale (hybrid) is active."""
+        """Disable the manual x scale spinboxes when auto-scale (hybrid) is active."""
         tip = '' if enabled else 'Auto-scaled from bg-ROI in hybrid mode'
         for sb in (self.ds_dark_scale_sb, self.us_dark_scale_sb):
             sb.setEnabled(enabled)
@@ -1110,97 +1296,56 @@ class BackgroundSubtractionGB(QtWidgets.QGroupBox):
 
     def set_us_row_visible(self, visible):
         """Hide the US dark row entirely (used when measurement mode is single)."""
-        for w in (self._us_label, self.load_us_dark_btn, self.clear_us_dark_btn,
-                  self.us_dark_filename_lbl, self.us_dark_scale_sb):
-            w.setVisible(visible)
+        self._us_row_on = bool(visible)
+        self._apply_row_visibility()
 
 
-class CalBackgroundSubtractionGB(QtWidgets.QGroupBox):
+class BackgroundSubtractionGB(_DarkSubtractionGB):
+    """Per-configuration background subtraction mode with optional prerecorded dark.
+
+    Modes:
+      * In-situ ROI  - sum a per-side ROI on the same frame (indices 2/3).
+      * Prerecorded dark - subtract a stored dark image per side, scaled by the
+        manual x spinbox.
+      * Hybrid (auto-scaled dark) - subtract a stored dark image per side,
+        auto-scaled by mean(bg-ROI on current image) / mean(same bg-ROI on
+        dark image). Manual x spinbox is inactive.
+      * Off - no subtraction.
+
+    Dark-file rows (DS + US) are shown in Prerecorded and Hybrid modes. In
+    single-sided measurement mode the US row is hidden (see
+    TemperatureWidget.apply_measurement_mode).
+    """
+
+    TITLE = 'Background subtraction'
+    MODES = ('In-situ ROI', 'Prerecorded dark', 'Hybrid (auto-scaled dark)',
+             'Kinetics trend', 'Off')
+
+
+class CalBackgroundSubtractionGB(_DarkSubtractionGB):
     """Photron-only decoupled cal-image background subtraction.
 
     Mirrors BackgroundSubtractionGB but drives the *calibration* spectrum's
     background handling independently of the data spectrum. Visible only when
     the user has enabled Photron centered-window cross-mode. The additional
     'Shared with data' mode makes the cal-bg follow the data-bg settings
-    (legacy behaviour) — this is the default.
+    (legacy behaviour) - this is the default.
     """
-    def __init__(self, *args, **kwargs):
-        super().__init__('Cal background subtraction (Photron)')
-        self._layout = QtWidgets.QGridLayout()
-        self._layout.setContentsMargins(6, 4, 6, 4)
-        self._layout.setHorizontalSpacing(6)
-        self._layout.setVerticalSpacing(4)
 
-        self._layout.addWidget(QtWidgets.QLabel('Mode:'), 0, 0)
-        self.mode_combo = QtWidgets.QComboBox()
-        self.mode_combo.addItems(['Shared with data', 'In-situ ROI',
-                                   'Prerecorded dark',
-                                   'Hybrid (auto-scaled dark)', 'Off'])
-        self._layout.addWidget(self.mode_combo, 0, 1, 1, 4)
-
-        self._ds_label = QtWidgets.QLabel('DS:')
-        self.load_ds_dark_btn = QtWidgets.QPushButton('Load…')
-        self.clear_ds_dark_btn = QtWidgets.QPushButton('Clear')
-        self.ds_dark_filename_lbl = QtWidgets.QLabel('None')
-        self.ds_dark_filename_lbl.setStyleSheet('color: gray;')
-        self.ds_dark_scale_sb = QtWidgets.QDoubleSpinBox()
-        self.ds_dark_scale_sb.setDecimals(3)
-        self.ds_dark_scale_sb.setRange(0.0, 1e6)
-        self.ds_dark_scale_sb.setSingleStep(0.1)
-        self.ds_dark_scale_sb.setValue(1.0)
-        self.ds_dark_scale_sb.setPrefix('× ')
-        self.ds_dark_scale_sb.setMaximumWidth(90)
-        self._layout.addWidget(self._ds_label,           1, 0)
-        self._layout.addWidget(self.load_ds_dark_btn,    1, 1)
-        self._layout.addWidget(self.clear_ds_dark_btn,   1, 2)
-        self._layout.addWidget(self.ds_dark_filename_lbl,1, 3)
-        self._layout.addWidget(self.ds_dark_scale_sb,    1, 4)
-
-        self._us_label = QtWidgets.QLabel('US:')
-        self.load_us_dark_btn = QtWidgets.QPushButton('Load…')
-        self.clear_us_dark_btn = QtWidgets.QPushButton('Clear')
-        self.us_dark_filename_lbl = QtWidgets.QLabel('None')
-        self.us_dark_filename_lbl.setStyleSheet('color: gray;')
-        self.us_dark_scale_sb = QtWidgets.QDoubleSpinBox()
-        self.us_dark_scale_sb.setDecimals(3)
-        self.us_dark_scale_sb.setRange(0.0, 1e6)
-        self.us_dark_scale_sb.setSingleStep(0.1)
-        self.us_dark_scale_sb.setValue(1.0)
-        self.us_dark_scale_sb.setPrefix('× ')
-        self.us_dark_scale_sb.setMaximumWidth(90)
-        self._layout.addWidget(self._us_label,           2, 0)
-        self._layout.addWidget(self.load_us_dark_btn,    2, 1)
-        self._layout.addWidget(self.clear_us_dark_btn,   2, 2)
-        self._layout.addWidget(self.us_dark_filename_lbl,2, 3)
-        self._layout.addWidget(self.us_dark_scale_sb,    2, 4)
-
-        self.setLayout(self._layout)
-        self.setMaximumWidth(300)
-        self._set_dark_rows_visible(False)
-
-    def _set_dark_rows_visible(self, visible):
-        for w in (self._ds_label, self.load_ds_dark_btn, self.clear_ds_dark_btn,
-                  self.ds_dark_filename_lbl, self.ds_dark_scale_sb,
-                  self._us_label, self.load_us_dark_btn, self.clear_us_dark_btn,
-                  self.us_dark_filename_lbl, self.us_dark_scale_sb):
-            w.setVisible(visible)
-
-    def set_scale_spinboxes_enabled(self, enabled):
-        tip = '' if enabled else 'Auto-scaled from bg-ROI in hybrid mode'
-        for sb in (self.ds_dark_scale_sb, self.us_dark_scale_sb):
-            sb.setEnabled(enabled)
-            sb.setToolTip(tip)
-
-    def set_us_row_visible(self, visible):
-        for w in (self._us_label, self.load_us_dark_btn, self.clear_us_dark_btn,
-                  self.us_dark_filename_lbl, self.us_dark_scale_sb):
-            w.setVisible(visible)
+    TITLE = 'Cal background subtraction (Photron)'
+    MODES = ('Shared with data', 'In-situ ROI', 'Prerecorded dark',
+             'Hybrid (auto-scaled dark)', 'Off')
 
 
 class TemperatureCalibrationSection(QtWidgets.QGroupBox):
     def __init__(self, *args, **kwargs):
         super().__init__('Intensity calibration')
         self._layout = QtWidgets.QVBoxLayout()
+        # This section nests group boxes inside a group box; at the default
+        # margins the two sets of padding alone cost more than 20 px of the
+        # sidebar's width budget.
+        self._layout.setContentsMargins(4, 4, 4, 4)
+        self._layout.setSpacing(4)
 
         self.downstream_gb = CalibrationGB('Downstream', 'rgba(255, 215, 0, 255)')
         self.upstream_gb = CalibrationGB('Upstream', 'rgba(255, 111, 97, 255)')
@@ -1217,7 +1362,6 @@ class TemperatureCalibrationSection(QtWidgets.QGroupBox):
 
         #self._layout.addSpacerItem(VerticalSpacerItem())
         self.setLayout(self._layout)
-        self.setMaximumWidth(300)
 
     def attach_cal_background_gb(self, gb):
         """Insert the cal-bg group into this section's layout (Photron mode)."""
@@ -1260,18 +1404,20 @@ class TemperatureFitSettings(QtWidgets.QGroupBox):
         # gate is off). Both persisted per-configuration.
         self.counts_filter_cb = QtWidgets.QCheckBox('Dual-side counts gate')
         self.counts_filter_cb.setChecked(True)
-        self._layout.addWidget(self.counts_filter_cb, 2, 0)
+        # Spans both columns, with the threshold on the line below: the
+        # checkbox label alone is wider than half the sidebar.
+        self._layout.addWidget(self.counts_filter_cb, 2, 0, 1, 2)
+        self._layout.addWidget(QtWidgets.QLabel('Threshold'), 3, 0)
         self.counts_filter_threshold_sb = QtWidgets.QDoubleSpinBox()
         self.counts_filter_threshold_sb.setDecimals(1)
         self.counts_filter_threshold_sb.setRange(0.0, 100.0)
         self.counts_filter_threshold_sb.setSingleStep(0.5)
         self.counts_filter_threshold_sb.setSuffix(' %')
         self.counts_filter_threshold_sb.setValue(7.5)
-        self._layout.addWidget(self.counts_filter_threshold_sb, 2, 1)
+        self._layout.addWidget(self.counts_filter_threshold_sb, 3, 1)
         self.counts_filter_cb.toggled.connect(self.counts_filter_threshold_sb.setEnabled)
 
         self.setLayout(self._layout)
-        self.setMaximumWidth(300)
 
 class FilterSettings(QtWidgets.QGroupBox):
     def __init__(self, *args, **kwargs):
@@ -1330,7 +1476,6 @@ class FilterSettings(QtWidgets.QGroupBox):
         self._layout.addWidget(self.freq_max_sb, 5, 2, 1, 2)
 
         self.setLayout(self._layout)
-        self.setMaximumWidth(300)
 
     def set_mode(self, mode):
         """Hide the US filter row in single-sided mode."""
@@ -1355,16 +1500,39 @@ class CalibrationGB(QtWidgets.QGroupBox):
         self.clear_file_btn.setToolTip(
             'Drop the intensity calibration for this side; corrected spectrum '
             'falls back to raw ROI counts (transfer function = 1).')
-        self.file_lbl = QtWidgets.QLabel('Select File...')
+        # Calibration filename, provenance and standard-spectrum filename each
+        # get a full-width row of their own below the buttons. Sharing a row
+        # with Load/Clear left them ~144 px for names that need ~255 px, so
+        # they were clipped with no way to read the rest. ElidingLabel keeps
+        # the full string in the tooltip when even full width isn't enough.
+        self.file_lbl = ElidingLabel('Select File...')
+        # The panel is capped at 300 px, narrower than a typical calibration
+        # name, so wrap rather than elide: the name must be readable without
+        # hovering. Secondary detail below stays elided with a tooltip.
+        self.file_lbl.setWordWrap(True)
+        # Readout-mode badge — (full-chip) / (kinetics) / (full-chip,
+        # auto-adapted). Needs a full-width row of its own: beside the
+        # buttons it only had ~59 px, enough for the shortest value and
+        # nothing else.
+        self.file_mode_lbl = ElidingLabel('')
+        self.file_mode_lbl.setStyleSheet('color: gray;')
+        self.file_mode_lbl.setWordWrap(True)
+        # When the calibration was collected and with what settings, so a
+        # config restored from an auto-saved .trs can be identified without
+        # opening the file. Full detail in the tooltip.
+        self.file_info_lbl = ElidingLabel('')
+        self.file_info_lbl.setStyleSheet('color: gray; font-size: 10px;')
+        self.file_info_lbl.setWordWrap(True)
 
         self.temperature_txt = QtWidgets.QLineEdit('2000')
-        self.temperature_txt.setMinimumWidth(70)
+        self.temperature_txt.setMinimumWidth(FIELD_WIDTH)
         self.temperature_unit_lbl = QtWidgets.QLabel('K')
 
         self.temperature_rb = QtWidgets.QRadioButton('Temperature')
         self.standard_rb = QtWidgets.QRadioButton('Standard Spectrum')
         self.load_standard_btn = QtWidgets.QPushButton('...')
-        self.standard_file_lbl = QtWidgets.QLabel('Select File...')
+        self.standard_file_lbl = ElidingLabel('Select File...')
+        self.standard_file_lbl.setWordWrap(True)
         self.save_standard_btn = QtWidgets.QPushButton('Save Standard')
 
         self.start_frame_lbl = QtWidgets.QLabel('Start frame')
@@ -1385,20 +1553,43 @@ class CalibrationGB(QtWidgets.QGroupBox):
             # 1-based: reject 0 and negatives at the keyboard.
             _w.setValidator(QtGui.QIntValidator(1, 1000000))
 
+        # The panel is capped at 300 px, so anything with a long caption gets
+        # a full-width row of its own rather than a quarter-width cell. That
+        # is what used to clip the filenames and the two radio captions. The
+        # settings column is inside a QScrollArea, so the extra height costs
+        # nothing.
+        #
+        # Reading order for the loaded calibration: what file, what kind of
+        # readout, when it was taken.
+        #
+        #   0  [ Load File ][Clear]
+        #   1  calibration filename ...............
+        #   2  (full-chip, auto-adapted)
+        #   3  collected … · detector · exposure ..
+        #   4  (o) Temperature
+        #   5  [ 2000 ][K]
+        #   6  (o) Standard Spectrum
+        #   7  [ ... ]
+        #   8  standard spectrum filename .........
+        #   9  Start frame        [      ]
+        #  10  End frame          [      ]
+        #  11  [ Save Standard ]
         self._layout.addWidget(self.load_file_btn, 0, 0, 1, 2)
-        self._layout.addWidget(self.clear_file_btn, 0, 2)
-        self._layout.addWidget(self.file_lbl, 0, 3)
-        self._layout.addWidget(self.temperature_txt, 1, 0, 1, 2)
-        self._layout.addWidget(self.temperature_unit_lbl, 1, 2)
-        self._layout.addWidget(self.temperature_rb, 1, 3)
-        self._layout.addWidget(self.load_standard_btn, 2, 1, 1, 2)
-        self._layout.addWidget(self.standard_rb, 2, 3)
-        self._layout.addWidget(self.standard_file_lbl, 3, 3)
-        self._layout.addWidget(self.start_frame_lbl, 4, 0, 1,2)
-        self._layout.addWidget(self.start_frame, 4, 2, 1,2)
-        self._layout.addWidget(self.end_frame_lbl, 5, 0, 1,2)
-        self._layout.addWidget(self.end_frame,5, 2,1,2)
-        self._layout.addWidget(self.save_standard_btn, 6, 0, 1, 2)
+        self._layout.addWidget(self.clear_file_btn, 0, 2, 1, 2)
+        self._layout.addWidget(self.file_lbl, 1, 0, 1, 4)
+        self._layout.addWidget(self.file_mode_lbl, 2, 0, 1, 4)
+        self._layout.addWidget(self.file_info_lbl, 3, 0, 1, 4)
+        self._layout.addWidget(self.temperature_rb, 4, 0, 1, 4)
+        self._layout.addWidget(self.temperature_txt, 5, 0, 1, 2)
+        self._layout.addWidget(self.temperature_unit_lbl, 5, 2)
+        self._layout.addWidget(self.standard_rb, 6, 0, 1, 4)
+        self._layout.addWidget(self.load_standard_btn, 7, 0, 1, 2)
+        self._layout.addWidget(self.standard_file_lbl, 8, 0, 1, 4)
+        self._layout.addWidget(self.start_frame_lbl, 9, 0, 1, 2)
+        self._layout.addWidget(self.start_frame, 9, 2, 1, 2)
+        self._layout.addWidget(self.end_frame_lbl, 10, 0, 1, 2)
+        self._layout.addWidget(self.end_frame, 10, 2, 1, 2)
+        self._layout.addWidget(self.save_standard_btn, 11, 0, 1, 2)
 
         self.setLayout(self._layout)
         self.style_widgets()
@@ -1411,8 +1602,7 @@ class CalibrationGB(QtWidgets.QGroupBox):
         self.temperature_rb.toggle()
 
     def set_stylesheet(self):
-        style_str = "QGroupBox { color: %s; border: 1px solid %s}" % (self.color, self.color)
-        self.setStyleSheet(style_str)
+        self.setStyleSheet(tinted_group_box_style(self.color))
 
 
 class SetupEpicsDialog(QtWidgets.QDialog):
